@@ -1,0 +1,86 @@
+name: Build Kinesis Kernel (MIUI + KSU)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          depth: 1
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex git kmod \
+            libelf-dev libncurses5-dev libssl-dev lz4 python3 \
+            python-is-python3 rsync unzip wget xz-utils zip zstd
+
+      - name: Setup Neutron Clang
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/clang"
+          cd "$GITHUB_WORKSPACE/clang"
+          bash <(curl -s "https://githubusercontent.com") -S
+
+      - name: Setup KernelSU (if not already present)
+        run: |
+          if [ ! -d "KernelSU" ] && [ ! -d "drivers/kernelsu" ]; then
+            curl -LSs "https://githubusercontent.com" | bash -s v0.9.5
+          fi
+
+      - name: Configure and build kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          DEFCONFIG="vendor/xiaomi/miatoll_defconfig"
+
+          sed -i '/^CONFIG_DEFAULT_CFQ=y/d;/^CONFIG_DEFAULT_NOOP=y/d' "arch/arm64/configs/$DEFCONFIG"
+
+          make O=out "$DEFCONFIG"
+          ./scripts/config --file out/.config \
+            -e IOSCHED_DEADLINE \
+            -e DEFAULT_DEADLINE \
+            -d DEFAULT_CFQ \
+            -d DEFAULT_NOOP \
+            --set-str DEFAULT_IOSCHED "deadline" \
+            -e KPROBES \
+            -e HAVE_KPROBES \
+            -e KPROBE_EVENTS \
+            -e KSU
+          make O=out olddefconfig
+
+          make -j"$(nproc --all)" O=out \
+            LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image.gz-dtb dtbo.img
+
+      - name: Package with AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/LICENSE
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' AnyKernel3/anykernel.sh
+          sed -i 's/device.name1=.*/device.name1=miatoll/g' AnyKernel3/anykernel.sh
+          sed -i 's/device.name2=.*/device.name2=curtana/g' AnyKernel3/anykernel.sh
+          sed -i 's/device.name3=.*/device.name3=joyeuse/g' AnyKernel3/anykernel.sh
+          sed -i 's/device.name4=.*/device.name4=excalibur/g' AnyKernel3/anykernel.sh
+          sed -i 's/device.name5=.*/device.name5=gram/g' AnyKernel3/anykernel.sh
+          sed -i 's|BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|g' AnyKernel3/anykernel.sh
+          cp out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
+          [ -f out/arch/arm64/boot/dtbo.img ] && cp out/arch/arm64/boot/dtbo.img AnyKernel3/
+          cd AnyKernel3
+          zip -r9 "$GITHUB_WORKSPACE/Kinesis-miatoll-HyperOS_MIUI-KSU-deadline.zip" .
+
+      - name: Upload flashable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kinesis-miatoll-HyperOS_MIUI-KSU-deadline
+          path: Kinesis-miatoll-HyperOS_MIUI-KSU-deadline.zip
